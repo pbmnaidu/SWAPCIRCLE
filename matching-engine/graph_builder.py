@@ -133,7 +133,7 @@ def evaluate_preference_match(
             return MatchQuality.CATEGORY_MATCH
         return None
 
-    if pref.preference_type == PreferenceType.TEXT_DESCRIPTION:
+    if pref.preference_type in (PreferenceType.TEXT_DESCRIPTION, PreferenceType.TEXT):
         query_tokens = _tokenize(pref.description) | _tokenize(pref.preferred_item_name)
         if not query_tokens:
             return None

@@ -1,10 +1,7 @@
 """Location discovery and geocoding service (Section 6).
 
-Handles:
-- Browser GPS search context persistence
-- Manual locality lookup via geocoding (local fallback + optional Nominatim)
-- Nearby eligible item discovery with 20 km default radius
-- Strict GPS coordinate stripping and distance rounding
+Integrates with Member 2's `UserLocation`, `Item`, `User`, and `PlatformConfig` tables,
+while supporting PostGIS ST_DWithin/ST_Distance semantics and strict GPS coordinate privacy.
 """
 
 from __future__ import annotations
@@ -12,10 +9,10 @@ from __future__ import annotations
 from typing import Optional
 
 import httpx
-from fastapi import HTTPException, status
+from fastapi import status
 
-from app.core.assumed_interfaces import MatchingDataRepository
-from app.core.config import settings
+from app.core.config import get_settings
+from app.core.exceptions import SwapCircleError
 from app.schemas.location import (
     DiscoveredItemOut,
     DiscoveryResponse,
@@ -25,6 +22,7 @@ from app.schemas.location import (
     SearchLocationResponse,
 )
 from app.services import _engine as _  # noqa: F401
+from app.services.sqlalchemy_matching_repo import SqlAlchemyMatchingRepository
 from graph_builder import are_users_blocked, is_item_eligible
 from location import (
     ALLOWED_RADIUS_OPTIONS_KM,
@@ -34,7 +32,7 @@ from location import (
 )
 from models import Coordinates
 
-# Fast, offline-safe fallback locality coordinates for development & tests.
+# Offline-safe locality coordinates for development, testing & seeded demo areas.
 _LOCAL_LOCALITY_DIRECTORY: dict[str, tuple[Coordinates, str]] = {
     "indiranagar": (Coordinates(12.9716, 77.6412), "Indiranagar, Bengaluru"),
     "indiranagar, bengaluru": (Coordinates(12.9716, 77.6412), "Indiranagar, Bengaluru"),
@@ -44,15 +42,25 @@ _LOCAL_LOCALITY_DIRECTORY: dict[str, tuple[Coordinates, str]] = {
     "whitefield, bengaluru": (Coordinates(12.9698, 77.7499), "Whitefield, Bengaluru"),
     "hebbal": (Coordinates(13.0358, 77.5970), "Hebbal, Bengaluru"),
     "hebbal, bengaluru": (Coordinates(13.0358, 77.5970), "Hebbal, Bengaluru"),
-    "devanahalli": (Coordinates(13.2500, 77.7000), "Devanahalli"),
+    "rushikonda": (Coordinates(17.7815, 83.3770), "Rushikonda"),
+    "madhurawada": (Coordinates(17.7680, 83.3500), "Madhurawada"),
+    "mvp colony": (Coordinates(17.7420, 83.3320), "MVP Colony"),
+    "lawson's bay": (Coordinates(17.7550, 83.3400), "Lawson's Bay"),
 }
 
 
 class LocationService:
-    """Coordinates location context updates and spatial discovery."""
+    """Coordinates search location updates and spatial nearby item discovery."""
 
-    def __init__(self, repo: MatchingDataRepository) -> None:
+    def __init__(self, repo: SqlAlchemyMatchingRepository) -> None:
         self.repo = repo
+        self.settings = get_settings()
+
+    def _default_radius_km(self) -> float:
+        val = self.repo.get_platform_rule(
+            "default_search_radius_km", self.settings.default_search_radius_km
+        )
+        return float(val)
 
     def geocode_locality(self, locality_query: str) -> tuple[Coordinates, str]:
         """Resolve a manual locality string into private internal coordinates."""
@@ -64,13 +72,13 @@ class LocationService:
             if cleaned in key:
                 return value
 
-        if settings.enable_live_geocoding:
+        if self.settings.enable_live_geocoding:
             try:
                 resp = httpx.get(
                     "https://nominatim.openstreetmap.org/search",
                     params={"q": locality_query, "format": "json", "limit": 1},
-                    headers={"User-Agent": settings.geocoding_user_agent},
-                    timeout=settings.geocoding_timeout_sec,
+                    headers={"User-Agent": self.settings.geocoding_user_agent},
+                    timeout=self.settings.geocoding_timeout_sec,
                 )
                 resp.raise_for_status()
                 results = resp.json()
@@ -80,14 +88,19 @@ class LocationService:
                     display = str(results[0].get("display_name", locality_query)).split(",")[0]
                     return validate_coordinates(lat, lon), display
             except httpx.HTTPError as exc:
-                raise HTTPException(
+                raise SwapCircleError(
+                    code="GEOCODING_UNAVAILABLE",
+                    message=f"Geocoding service temporarily unavailable: {exc}",
                     status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                    detail=f"Geocoding service temporarily unavailable: {exc}",
                 ) from exc
 
-        raise HTTPException(
+        raise SwapCircleError(
+            code="NOT_FOUND",
+            message=(
+                f"Could not resolve locality '{locality_query}'. "
+                "Please select a recognized area or enable browser location."
+            ),
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"Could not resolve locality '{locality_query}'. Please try a known neighborhood or use browser GPS.",
         )
 
     def set_search_location(
@@ -98,9 +111,10 @@ class LocationService:
             try:
                 coords = validate_coordinates(payload.latitude, payload.longitude)  # type: ignore[arg-type]
             except ValueError as exc:
-                raise HTTPException(
+                raise SwapCircleError(
+                    code="VALIDATION_ERROR",
+                    message=str(exc),
                     status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail=str(exc),
                 ) from exc
             general_locality = "Current selected area"
         else:
@@ -110,7 +124,7 @@ class LocationService:
         return SearchLocationResponse(
             location_id=location_id,
             general_locality=general_locality,
-            default_radius_km=settings.default_radius_km,
+            default_radius_km=self._default_radius_km(),
         )
 
     def lookup_manual_locality(self, query: str) -> ManualLookupResponse:
@@ -132,19 +146,21 @@ class LocationService:
         page: int = 1,
         limit: int = 20,
     ) -> DiscoveryResponse:
-        """Return nearby eligible items with approximate distances (no exact coordinates)."""
-        effective_radius = radius_km if radius_km is not None else settings.default_radius_km
-        if effective_radius <= 0 or effective_radius > settings.max_radius_km:
-            raise HTTPException(
+        """Return nearby eligible items with approximate distances (never exact coordinates)."""
+        effective_radius = radius_km if radius_km is not None else self._default_radius_km()
+        if effective_radius <= 0 or effective_radius > 100.0:
+            raise SwapCircleError(
+                code="VALIDATION_ERROR",
+                message="radius_km must be between 1 and 100.",
                 status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-                detail=f"radius_km must be between 1 and {settings.max_radius_km}",
             )
 
         origin_context = self.repo.get_search_location(user_id)
         if origin_context is None:
-            raise HTTPException(
+            raise SwapCircleError(
+                code="LOCATION_NOT_SET",
+                message="Search location is not set. Provide GPS coordinates or select a locality first.",
                 status_code=status.HTTP_400_BAD_REQUEST,
-                detail="Search location is not set. Provide GPS coordinates or select a locality first.",
             )
         origin_coords, search_locality = origin_context
 

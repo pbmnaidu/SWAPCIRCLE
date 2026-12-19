@@ -2,14 +2,34 @@
 __pycache__/
 *.py[cod]
 *$py.class
-.pytest_cache/
+*.so
+.Python
 .venv/
 venv/
 env/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment & Secrets
 .env
 .env.*
+!.env.example
 
-# IDE & OS
+# Local SQLite / Storage
+*.db
+*.sqlite3
+local_storage/
+
+# Node / Vite / TypeScript
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Uploaded archives
+*.zip
+
+# IDE / OS
 .vscode/
 .idea/
 .DS_Store

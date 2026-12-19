@@ -1,30 +1,64 @@
-# SwapCircle – Member 3 Integration & API Contracts
+# SwapCircle Shared API Contracts (`v1`)
 
-This document defines the shared contracts between **Member 3 (Matching Engine & Location Services)** and Members 1, 2, and 4.
+Base URL prefix: `/api/v1` (M2 & M3) and `/api` / `/ws` (M4)  
+Authentication: `Authorization: Bearer <supabase_access_token>`  
+Source of truth: [SWAPCIRCLE_doc.docx](../SWAPCIRCLE_doc.docx) and [SwapCircle Three-Way Exchange.pdf](../SwapCircle%20Three-Way%20Exchange.pdf).
 
-## 1. Handover Hop Convention
-Inside the NetworkX graph (`graph_builder.py`), directed edges `A -> B` represent *"User A wants `target_item_id` owned by User B, offering `offered_item_id` in return."*
-In API responses (`hops`), Member 3 converts cycles into physical item-movement legs matching the UI (`You → Kabir → Meera → You`):
-- `giver_user_id` -> hands `item_id` (`item_name`) -> `receiver_user_id`
-- `approximate_distance_km` is rounded to `0.5 km` increments (minimum `1.0 km`) to protect home location privacy. Raw `latitude`/`longitude` are **never** exposed in any response.
+---
 
-## 2. Location Endpoints (`routers/locations.py`)
-- `POST /api/v1/locations/search-context`
-  - Body: `{ "mode": "gps", "latitude": float, "longitude": float }` OR `{ "mode": "manual", "locality_query": str }`
-  - Returns: `{ "location_id": str, "general_locality": str, "default_radius_km": 20.0 }`
-- `GET /api/v1/locations/lookup?q=<locality>`
-  - Returns: `{ "query": str, "resolved_locality": str, "supported_radii_km": [5, 10, 20, 30, 50] }`
-- `GET /api/v1/locations/discover?radius_km=20&category=&condition=&q=&page=1&limit=20`
-  - Returns paginated `DiscoveredItemOut` cards (no raw coordinates).
+## 1. Standard Error Response Envelope (M2 / M3)
+```json
+{
+  "error": {
+    "code": "RESERVATION_CONFLICT",
+    "message": "One or more items are already reserved in another exchange.",
+    "details": {}
+  }
+}
+```
 
-## 3. Matching Endpoints (`routers/matching.py`)
-- `POST /api/v1/matching/generate` (optional body: `{ radius_km, max_cycle_length, strict_handover_radius }`)
-- `GET /api/v1/matching/cycles` -> ranked non-dismissed `CandidateCycleOut` list.
-- `GET /api/v1/matching/cycles/{match_id}` -> cycle details (403 if requester is not a participant).
-- `POST /api/v1/matching/cycles/{match_id}/dismiss` -> hides cycle for the current user (`Not this one`).
-- `POST /api/v1/matching/validate` -> `{ "match_id": str }` -> `{ "match_id": str, "is_valid": bool, "invalid_reasons": [...] }` (called before Member 2 reserves items).
-- `POST /api/v1/matching/alerts/check-listing/{item_id}` -> triggered after Member 2 marks a new listing `verified`.
+## 2. Canonical Status & Classification Enums
+- **Item Categories:** `electronics`, `books`, `furniture`, `clothing_accessories`, `sports_equipment`, `stationery`, `home_appliances`, `musical_instruments`, `other`
+- **Item Condition:** `new`, `like_new`, `good`, `fair`, `usable_with_defects`
+- **Availability Status:** `available`, `unavailable`, `exchanged`, `removed`
+- **Verification Status:** `pending`, `verified`, `failed`, `requires_manual_review`
+- **Exchange Status (10-state lifecycle):** `proposed`, `awaiting_participant_acceptance`, `awaiting_owner_availability_confirmation`, `reserved`, `ready_for_handover`, `handover_in_progress`, `completed`, `cancelled`, `expired`, `disputed`
+- **Reservation Status:** `active`, `released`, `expired`, `completed`
 
-## 4. Assumed Interfaces for Member 2 & Member 4
-- **Member 2:** Replace `app.core.assumed_interfaces.get_current_user` and `InMemoryMatchingRepository` with Supabase JWT validation + SQLAlchemy/PostgreSQL implementation using `backend/app/database/migrations/001_member3_postgis_and_matching.sql` and `backend/app/database/postgis_queries.py`.
-- **Member 4:** Implement `NotificationEmitter.emit_new_compatible_item_alert(...)` in `notification_service.py` and call `POST /api/v1/matching/validate` (or `MatchingService.validate_match_for_reservation`) before invoking Member 2's atomic reservation lock.
+---
+
+## 3. Member 2 – Core Auth, Users, Items, Geotag, Reservations & Admin (`/api/v1`)
+- `GET /api/v1/health` – DB connectivity probe
+- `POST /api/v1/auth/sync` – Idempotent Supabase Auth user sync
+- `GET|PATCH /api/v1/users/me`, `PUT /api/v1/users/me/location`, `GET /api/v1/users/{user_id}/public`, `POST /api/v1/users/me/deactivate`
+- `POST|GET /api/v1/items`, `GET /api/v1/items/mine`, `GET|PATCH|DELETE /api/v1/items/{item_id}`
+- `PATCH /api/v1/items/{item_id}/availability`, `PUT /api/v1/items/{item_id}/wanted`
+- `POST /api/v1/items/{item_id}/images`, `DELETE /api/v1/items/{item_id}/images/{image_id}`, `GET /api/v1/items/{item_id}/ownership-history`
+- `POST /api/v1/reservations/validate`, `POST /api/v1/reservations`, `GET /api/v1/reservations/{exchange_id}`, `POST /api/v1/reservations/{exchange_id}/release`
+- `POST /api/v1/internal/jobs/expire-reservations` (`X-Cron-Secret`)
+- `GET /api/v1/admin/stats`, `GET /api/v1/admin/users`, `PATCH /api/v1/admin/users/{user_id}/status`, `GET /api/v1/admin/listings/pending-review`, `GET /api/v1/admin/verifications/{verification_id}/evidence`, `PATCH /api/v1/admin/listings/{item_id}/moderate`, `GET /api/v1/admin/exchanges`, `GET /api/v1/admin/reservations`, `GET /api/v1/admin/audit-logs`, `GET|PUT /api/v1/admin/config`
+
+---
+
+## 4. Member 3 – Location Discovery & Graph-Based Matching (`/api/v1`)
+- `POST /api/v1/locations/search-context` – Store browser GPS (`gps`) or manual area (`manual`), returns general locality only
+- `GET /api/v1/locations/lookup?q=<locality>` – Manual locality lookup
+- `GET /api/v1/locations/discover?radius_km=20&category=&condition=&q=&page=1&limit=20` – Nearby eligible items (`approximate_distance_km` & `general_locality` only; **never** raw `latitude`/`longitude`)
+- `POST /api/v1/matching/generate` – Build item-level NetworkX graph & detect 2-person, mandatory 3-person, and bounded 4+ person cycles
+- `GET /api/v1/matching/cycles` – Retrieve ranked non-dismissed candidate cycles
+- `GET /api/v1/matching/cycles/{match_id}` – Cycle hop details & explainable score breakdown
+- `POST /api/v1/matching/cycles/{match_id}/dismiss` – Dismiss suggestion (`Not this one`)
+- `POST /api/v1/matching/validate` – Pre-reservation revalidation against live availability/reservations
+- `POST /api/v1/matching/alerts/check-listing/{item_id}` – Trigger non-reserving `new_compatible_item` wishlist notifications (also invoked automatically upon geotag verification in `items.py`)
+
+---
+
+## 5. Member 4 – Exchange Lifecycle, Chat, Notifications, Reviews & Disputes
+- `POST /api/exchanges/proposals`, `GET /api/exchanges/{exchange_id}`
+- `POST /api/exchanges/{exchange_id}/accept|reject|confirm-availability|confirm-handover|confirm-receipt|cancel`
+- `GET /api/exchanges/history/me`, `GET /api/exchanges/impact/summary`
+- `GET /api/conversations`, `GET /api/conversations/{conversation_id}/messages`, `POST /api/conversations/{conversation_id}/attachments`
+- `WS /ws/chat/{conversation_id}` & `WS /ws/notifications/{user_id}`
+- `GET /api/notifications`, `PATCH /api/notifications/{notification_id}/read`, `PATCH /api/notifications/read-all`
+- `POST /api/exchanges/{exchange_id}/reviews`, `GET /api/users/{user_id}/reviews`
+- `POST /api/exchanges/{exchange_id}/disputes`, `POST /api/disputes/{dispute_id}/respond`, `POST /api/admin/disputes/{dispute_id}/decision`, `POST /api/misconduct/{misconduct_id}/appeal`, `POST /api/admin/appeals/{appeal_id}/decision`

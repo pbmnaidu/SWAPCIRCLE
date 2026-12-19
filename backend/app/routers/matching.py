@@ -5,15 +5,11 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, BackgroundTasks, Body, Depends, Query
+from sqlalchemy.orm import Session
 
-from app.core.assumed_interfaces import (
-    AuthenticatedUser,
-    MatchingDataRepository,
-    NotificationEmitter,
-    get_current_user,
-    get_notification_emitter,
-    get_repository,
-)
+from app.core.permissions import get_current_user, require_active_user
+from app.database.connection import get_db
+from app.models.user import User
 from app.schemas.matching import (
     CandidateCycleOut,
     DismissMatchResponse,
@@ -24,21 +20,25 @@ from app.schemas.matching import (
     WishlistAlertCheckResponse,
 )
 from app.services.matching_service import MatchingService
+from app.services.sqlalchemy_matching_repo import (
+    DatabaseNotificationEmitter,
+    SqlAlchemyMatchingRepository,
+)
 
-router = APIRouter(prefix="/api/v1/matching", tags=["Matching"])
+router = APIRouter(prefix="/matching", tags=["Matching"])
 
 
-def _get_matching_service(
-    repo: MatchingDataRepository = Depends(get_repository),
-    notifier: NotificationEmitter = Depends(get_notification_emitter),
-) -> MatchingService:
-    return MatchingService(repo=repo, notifier=notifier)
+def _get_matching_service(db: Session = Depends(get_db)) -> MatchingService:
+    return MatchingService(
+        repo=SqlAlchemyMatchingRepository(db),
+        notifier=DatabaseNotificationEmitter(db),
+    )
 
 
 @router.post("/generate", response_model=MatchListResponse)
 def generate_candidate_cycles(
     payload: Optional[GenerateMatchesRequest] = Body(default=None),
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: User = Depends(require_active_user),
     service: MatchingService = Depends(_get_matching_service),
 ) -> MatchListResponse:
     """Generate and rank 2-person, 3-person, and bounded 4+ person candidate cycles."""
@@ -47,7 +47,7 @@ def generate_candidate_cycles(
 
 @router.get("/cycles", response_model=MatchListResponse)
 def retrieve_suggested_matches(
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     service: MatchingService = Depends(_get_matching_service),
 ) -> MatchListResponse:
     """Retrieve ranked, non-dismissed candidate exchange cycles for the current user."""
@@ -57,7 +57,7 @@ def retrieve_suggested_matches(
 @router.get("/cycles/{match_id}", response_model=CandidateCycleOut)
 def retrieve_match_details(
     match_id: str,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     service: MatchingService = Depends(_get_matching_service),
 ) -> CandidateCycleOut:
     """Retrieve detailed hop mapping and compatibility score breakdown for a cycle."""
@@ -67,7 +67,7 @@ def retrieve_match_details(
 @router.post("/cycles/{match_id}/dismiss", response_model=DismissMatchResponse)
 def dismiss_match_suggestion(
     match_id: str,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: User = Depends(require_active_user),
     service: MatchingService = Depends(_get_matching_service),
 ) -> DismissMatchResponse:
     """Dismiss a candidate cycle ('Not this one') without altering item availability."""
@@ -77,7 +77,7 @@ def dismiss_match_suggestion(
 @router.post("/validate", response_model=ValidateMatchResponse)
 def validate_current_match_eligibility(
     payload: ValidateMatchRequest,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: User = Depends(require_active_user),
     service: MatchingService = Depends(_get_matching_service),
 ) -> ValidateMatchResponse:
     """Revalidate all items & users in a candidate cycle right before reservation."""
@@ -91,7 +91,7 @@ def trigger_wishlist_match_alerts(
     background_tasks: BackgroundTasks,
     radius_km: Optional[float] = Query(default=None),
     async_mode: bool = Query(default=False),
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: User = Depends(require_active_user),
     service: MatchingService = Depends(_get_matching_service),
 ) -> WishlistAlertCheckResponse:
     """Check if a newly verified listing matches nearby users' wishlists (Section 15)."""

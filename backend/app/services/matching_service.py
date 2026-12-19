@@ -1,13 +1,13 @@
-"""Matching orchestration service bridging PostgreSQL/Repository and `matching-engine`."""
+"""Matching orchestration service bridging Member 2's DB and `matching-engine`."""
 
 from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import HTTPException, status
+from fastapi import status
 
-from app.core.assumed_interfaces import MatchingDataRepository, NotificationEmitter
-from app.core.config import settings
+from app.core.config import get_settings
+from app.core.exceptions import SwapCircleError
 from app.schemas.matching import (
     CandidateCycleOut,
     DismissMatchResponse,
@@ -19,6 +19,10 @@ from app.schemas.matching import (
     WishlistAlertCheckResponse,
 )
 from app.services import _engine as _  # noqa: F401
+from app.services.sqlalchemy_matching_repo import (
+    DatabaseNotificationEmitter,
+    SqlAlchemyMatchingRepository,
+)
 from cycle_detector import detect_cycles_for_user
 from graph_builder import (
     are_users_blocked,
@@ -76,30 +80,39 @@ class MatchingService:
 
     def __init__(
         self,
-        repo: MatchingDataRepository,
-        notifier: Optional[NotificationEmitter] = None,
+        repo: SqlAlchemyMatchingRepository,
+        notifier: Optional[DatabaseNotificationEmitter] = None,
     ) -> None:
         self.repo = repo
         self.notifier = notifier
+        self.settings = get_settings()
 
     def _build_config(self, payload: Optional[GenerateMatchesRequest] = None) -> MatchingConfig:
-        radius = payload.radius_km if payload and payload.radius_km else settings.default_radius_km
+        default_radius = float(
+            self.repo.get_platform_rule(
+                "default_search_radius_km", self.settings.default_search_radius_km
+            )
+        )
+        default_max_len = int(
+            self.repo.get_platform_rule("max_cycle_length", self.settings.max_cycle_length)
+        )
+        radius = payload.radius_km if payload and payload.radius_km else default_radius
         max_len = (
             payload.max_cycle_length
             if payload and payload.max_cycle_length
-            else settings.max_cycle_length
+            else default_max_len
         )
         strict = (
             payload.strict_handover_radius
             if payload and payload.strict_handover_radius is not None
-            else settings.strict_handover_radius
+            else self.settings.strict_handover_radius
         )
         return MatchingConfig(
             max_cycle_length=max_len,
             default_radius_km=radius,
             strict_handover_radius=strict,
             max_handover_distance_km=radius,
-            max_cycles_per_user=settings.max_cycles_per_user,
+            max_cycles_per_user=self.settings.max_cycles_per_user,
         )
 
     def generate_matches_for_user(
@@ -114,7 +127,6 @@ class MatchingService:
         raw_cycles = detect_cycles_for_user(graph, context, user_id, cfg)
         ranked = rank_cycles(raw_cycles, context, cfg)
 
-        # Exclude cycles previously dismissed by this user
         visible_cycles = [
             c for c in ranked if not self.repo.is_cycle_dismissed(user_id, c.cycle_hash)
         ]
@@ -135,15 +147,17 @@ class MatchingService:
         """Fetch full details of a candidate cycle if the user participates in it."""
         found = self.repo.get_candidate_cycle_by_match_id(match_id)
         if found is None:
-            raise HTTPException(
+            raise SwapCircleError(
+                code="NOT_FOUND",
+                message=f"Candidate match '{match_id}' not found.",
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Candidate match '{match_id}' not found",
             )
         _, cycle = found
         if user_id not in cycle.participant_ids:
-            raise HTTPException(
+            raise SwapCircleError(
+                code="FORBIDDEN",
+                message="You are not a participant in this candidate circle.",
                 status_code=status.HTTP_403_FORBIDDEN,
-                detail="You are not a participant in this candidate circle",
             )
         return _to_cycle_out(match_id, cycle)
 
@@ -151,9 +165,10 @@ class MatchingService:
         """Dismiss a suggested circle ('Not this one') without reserving or altering items."""
         ok = self.repo.dismiss_cycle(user_id, match_id)
         if not ok:
-            raise HTTPException(
+            raise SwapCircleError(
+                code="NOT_FOUND",
+                message=f"Candidate match '{match_id}' not found for this user.",
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Candidate match '{match_id}' not found for this user",
             )
         return DismissMatchResponse(
             match_id=match_id,
@@ -204,7 +219,6 @@ class MatchingService:
             if offered_item is None or not is_item_eligible(offered_item, receiver):
                 reasons.append(f"Offered item '{edge.offered_item_id}' is no longer eligible.")
             else:
-                # Confirm the wanted preference still matches target_item
                 still_matches = any(
                     evaluate_preference_match(pref, target_item) is not None
                     for pref in offered_item.wanted_preferences
@@ -229,15 +243,21 @@ class MatchingService:
         """
         new_item = self.repo.get_item(item_id)
         if new_item is None:
-            raise HTTPException(
+            raise SwapCircleError(
+                code="NOT_FOUND",
+                message=f"Listing '{item_id}' not found.",
                 status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Listing '{item_id}' not found",
             )
         owner = self.repo.get_user(new_item.owner_id)
         if not is_item_eligible(new_item, owner) or owner is None or owner.location is None:
             return WishlistAlertCheckResponse(item_id=item_id, notified_user_ids=[], alert_count=0)
 
-        effective_radius = radius_km if radius_km is not None else settings.default_radius_km
+        default_radius = float(
+            self.repo.get_platform_rule(
+                "default_search_radius_km", self.settings.default_search_radius_km
+            )
+        )
+        effective_radius = radius_km if radius_km is not None else default_radius
         users_by_id = {u.user_id: u for u in self.repo.list_eligible_users()}
         eligible_items = self.repo.list_eligible_items()
 

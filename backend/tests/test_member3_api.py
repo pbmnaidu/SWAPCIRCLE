@@ -1,32 +1,32 @@
-"""FastAPI integration tests for Member 3's Location & Matching endpoints."""
+"""Integrated FastAPI tests for Member 3 using Member 2's real DB, JWT auth & models."""
 
 from __future__ import annotations
 
-import sys
-from pathlib import Path
+from datetime import timedelta
 
-from fastapi.testclient import TestClient
-
-BACKEND_DIR = str(Path(__file__).resolve().parents[1])
-if BACKEND_DIR not in sys.path:
-    sys.path.insert(0, BACKEND_DIR)
-
-from app.core.assumed_interfaces import (
-    InMemoryMatchingRepository,
-    InMemoryNotificationEmitter,
-    get_notification_emitter,
-    get_repository,
-)
-from app.main import app
-from app.services import _engine as _  # noqa: F401
-from models import (
+from app.core.enums import (
+    AccountStatus,
     AvailabilityStatus,
+    ExchangeStatus,
+    ExchangeType,
+    ItemCategory,
     ItemCondition,
-    ListingItem,
+    LocationType,
     PreferenceType,
+    ReservationStatus,
     VerificationStatus,
-    WantedPreference,
 )
+from app.database.base import utc_now
+from app.models import (
+    ExchangeCycle,
+    Item,
+    Notification,
+    Reservation,
+    User,
+    UserLocation,
+    WantedItem,
+)
+from tests.conftest import make_jwt
 
 
 def _assert_no_raw_coordinates(obj: object) -> None:
@@ -42,36 +42,67 @@ def _assert_no_raw_coordinates(obj: object) -> None:
             _assert_no_raw_coordinates(item)
 
 
-def _make_client() -> tuple[TestClient, InMemoryMatchingRepository, InMemoryNotificationEmitter]:
-    repo = InMemoryMatchingRepository()
-    notifier = InMemoryNotificationEmitter()
-    app.dependency_overrides[get_repository] = lambda: repo
-    app.dependency_overrides[get_notification_emitter] = lambda: notifier
-    return TestClient(app), repo, notifier
-
-
-def test_auth_required_on_protected_endpoints() -> None:
-    client, _, _ = _make_client()
-    assert client.get("/health").status_code == 200
+def test_auth_required_on_member3_endpoints(test_env):
+    client, _ = test_env
+    assert client.get("/api/v1/health").status_code == 200
     assert client.get("/api/v1/locations/discover").status_code == 401
     assert client.get("/api/v1/matching/cycles").status_code == 401
 
 
-def test_location_discovery_radius_filters_and_privacy() -> None:
-    client, _, _ = _make_client()
-    headers = {"Authorization": "Bearer user_you"}
+def test_location_discovery_radius_filters_and_privacy(test_env, seed_circle):
+    client, SessionLocal = test_env
+    seed_circle()
+    you_headers = {"Authorization": f"Bearer {make_jwt('auth_you')}"}
 
-    # Manual locality lookup
-    lookup = client.get("/api/v1/locations/lookup", params={"q": "Indiranagar"}, headers=headers)
+    # Add a faraway user (> 30 km from Rushikonda) to verify radius filtering
+    db = SessionLocal()
+    try:
+        far_user = User(
+            user_id="usr_far",
+            auth_user_id="auth_far",
+            display_name="FarUser",
+        )
+        db.add(far_user)
+        db.flush()
+        far_loc = UserLocation(
+            location_id="loc_far",
+            user_id="usr_far",
+            latitude=18.2500,
+            longitude=83.8900,
+            locality="Srikakulam",
+            location_type=LocationType.REGISTERED.value,
+        )
+        db.add(far_loc)
+        db.flush()
+        far_user.registered_location_id = "loc_far"
+        db.add(
+            Item(
+                item_id="item_far_cam",
+                owner_id="usr_far",
+                item_name="Film Camera",
+                category_id=ItemCategory.ELECTRONICS.value,
+                description="Vintage 35mm camera",
+                condition=ItemCondition.GOOD.value,
+                availability_status=AvailabilityStatus.AVAILABLE.value,
+                verification_status=VerificationStatus.VERIFIED.value,
+                declared_location_id="loc_far",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    # Manual locality lookup (Rushikonda)
+    lookup = client.get("/api/v1/locations/lookup", params={"q": "Rushikonda"}, headers=you_headers)
     assert lookup.status_code == 200
-    assert lookup.json()["resolved_locality"] == "Indiranagar, Bengaluru"
+    assert lookup.json()["resolved_locality"] == "Rushikonda"
     _assert_no_raw_coordinates(lookup.json())
 
-    # Set GPS search location
+    # Set GPS search context
     set_loc = client.post(
         "/api/v1/locations/search-context",
-        json={"mode": "gps", "latitude": 12.9716, "longitude": 77.6412},
-        headers=headers,
+        json={"mode": "gps", "latitude": 17.7815, "longitude": 83.3770},
+        headers=you_headers,
     )
     assert set_loc.status_code == 200
     _assert_no_raw_coordinates(set_loc.json())
@@ -79,13 +110,13 @@ def test_location_discovery_radius_filters_and_privacy() -> None:
     # Invalid coordinates rejected
     bad_loc = client.post(
         "/api/v1/locations/search-context",
-        json={"mode": "gps", "latitude": 120.0, "longitude": 77.6},
-        headers=headers,
+        json={"mode": "gps", "latitude": 120.0, "longitude": 83.3},
+        headers=you_headers,
     )
     assert bad_loc.status_code == 422
 
-    # Default 20 km discovery excludes >30 km user_far & excludes user_you's own items
-    disc20 = client.get("/api/v1/locations/discover", headers=headers)
+    # Default 20 km discovery excludes far user & excludes own headphones
+    disc20 = client.get("/api/v1/locations/discover", headers=you_headers)
     assert disc20.status_code == 200
     data20 = disc20.json()
     _assert_no_raw_coordinates(data20)
@@ -95,109 +126,137 @@ def test_location_discovery_radius_filters_and_privacy() -> None:
     assert "Film Camera" not in names20
     assert "Wireless Headphones" not in names20
 
-    # Shrink radius to 5 km -> Whitefield (Atomic Habits, ~11.8 km) is excluded
-    disc5 = client.get("/api/v1/locations/discover", params={"radius_km": 5}, headers=headers)
-    assert disc5.status_code == 200
-    names5 = {item["item_name"] for item in disc5.json()["items"]}
-    assert "Steel Bottle" in names5
-    assert "Atomic Habits" not in names5
+    # Shrink radius to 4 km -> MVP Colony (Atomic Habits ~6.4 km) excluded, Madhurawada (~3.2 km) stays
+    disc4 = client.get("/api/v1/locations/discover", params={"radius_km": 4}, headers=you_headers)
+    assert disc4.status_code == 200
+    names4 = {item["item_name"] for item in disc4.json()["items"]}
+    assert "Steel Bottle" in names4
+    assert "Atomic Habits" not in names4
 
 
-def test_matching_lifecycle_dismiss_and_revalidation() -> None:
-    client, repo, _ = _make_client()
-    headers = {"Authorization": "Bearer user_you"}
+def test_matching_lifecycle_dismiss_and_reservation_revalidation(test_env, seed_circle):
+    client, SessionLocal = test_env
+    seed_circle()
+    you_headers = {"Authorization": f"Bearer {make_jwt('auth_you')}"}
+    rohan_headers = {"Authorization": f"Bearer {make_jwt('auth_rohan')}"}
 
-    gen = client.post("/api/v1/matching/generate", headers=headers)
+    # Add wanted preferences closing the 3-way loop:
+    # You (Headphones) -> Meera (Book) -> Kabir (Bottle) -> You
+    db = SessionLocal()
+    try:
+        db.add_all(
+            [
+                WantedItem(
+                    item_id="item_headphones",
+                    preferred_item_name="Atomic Habits",
+                    preferred_category=ItemCategory.BOOKS.value,
+                    preference_type=PreferenceType.SPECIFIC_ITEM.value,
+                    target_item_id="item_book",
+                ),
+                WantedItem(
+                    item_id="item_bottle",
+                    preferred_item_name="Wireless Headphones",
+                    preferred_category=ItemCategory.ELECTRONICS.value,
+                    preference_type=PreferenceType.SPECIFIC_ITEM.value,
+                    target_item_id="item_headphones",
+                ),
+                WantedItem(
+                    item_id="item_book",
+                    preferred_item_name="Steel Bottle",
+                    preferred_category=ItemCategory.OTHER.value,
+                    preference_type=PreferenceType.SPECIFIC_ITEM.value,
+                    target_item_id="item_bottle",
+                ),
+            ]
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    gen = client.post("/api/v1/matching/generate", headers=you_headers)
     assert gen.status_code == 200
     body = gen.json()
     _assert_no_raw_coordinates(body)
-    assert body["total"] >= 3  # 2-way (Jacket<->Lamp), 3-way (You-Kabir-Meera), 4-way (You-Isha-Meera-Kabir)
+    assert body["total"] == 1
+    cycle = body["cycles"][0]
+    assert cycle["exchange_type"] == "three_way"
+    assert cycle["participant_count"] == 3
+    match_id = cycle["match_id"]
 
-    exchange_types = {c["exchange_type"] for c in body["cycles"]}
-    assert "three_way" in exchange_types
-    assert "extended_circular" in exchange_types
+    # Non-participant Rohan cannot view candidate circle details
+    assert client.get(f"/api/v1/matching/cycles/{match_id}", headers=rohan_headers).status_code == 403
 
-    three_way = next(c for c in body["cycles"] if c["exchange_type"] == "three_way")
-    match_id = three_way["match_id"]
-
-    # Detail retrieval & unauthorized user check
-    detail = client.get(f"/api/v1/matching/cycles/{match_id}", headers=headers)
-    assert detail.status_code == 200
-    _assert_no_raw_coordinates(detail.json())
-
-    other_detail = client.get(
-        f"/api/v1/matching/cycles/{match_id}",
-        headers={"Authorization": "Bearer user_rohan"},
-    )
-    assert other_detail.status_code == 403
-
-    # Pre-reservation validation passes initially
-    val_ok = client.post(
-        "/api/v1/matching/validate",
-        json={"match_id": match_id},
-        headers=headers,
-    )
+    # Participant You can inspect details & pre-reservation validation succeeds
+    assert client.get(f"/api/v1/matching/cycles/{match_id}", headers=you_headers).status_code == 200
+    val_ok = client.post("/api/v1/matching/validate", json={"match_id": match_id}, headers=you_headers)
     assert val_ok.status_code == 200
     assert val_ok.json()["is_valid"] is True
 
-    # Simulate Member 2 reserving Kabir's Steel Bottle in another exchange
-    old_bottle = repo.items["item_steel_bottle"]
-    repo.items["item_steel_bottle"] = ListingItem(
-        item_id=old_bottle.item_id,
-        owner_id=old_bottle.owner_id,
-        item_name=old_bottle.item_name,
-        category_id=old_bottle.category_id,
-        description=old_bottle.description,
-        condition=old_bottle.condition,
-        availability_status=AvailabilityStatus.AVAILABLE,
-        verification_status=VerificationStatus.VERIFIED,
-        is_reserved=True,
-        wanted_preferences=old_bottle.wanted_preferences,
-    )
-    val_fail = client.post(
-        "/api/v1/matching/validate",
-        json={"match_id": match_id},
-        headers=headers,
-    )
+    # Simulate an active Reservation on Kabir's Steel Bottle in ex_1043
+    db = SessionLocal()
+    try:
+        db.add(
+            Reservation(
+                exchange_id="ex_1043",
+                item_id="item_bottle",
+                owner_id="usr_kabir",
+                reservation_status=ReservationStatus.ACTIVE.value,
+                expires_at=utc_now() + timedelta(hours=48),
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    val_fail = client.post("/api/v1/matching/validate", json={"match_id": match_id}, headers=you_headers)
     assert val_fail.status_code == 200
     assert val_fail.json()["is_valid"] is False
     assert any("Steel Bottle" in r for r in val_fail.json()["invalid_reasons"])
 
-    # Dismiss suggestion hides it from user_you's cycles
-    dismiss = client.post(f"/api/v1/matching/cycles/{match_id}/dismiss", headers=headers)
+    # Dismiss suggestion hides it from user_you
+    dismiss = client.post(f"/api/v1/matching/cycles/{match_id}/dismiss", headers=you_headers)
     assert dismiss.status_code == 200
-    after_dismiss = client.get("/api/v1/matching/cycles", headers=headers)
-    remaining_ids = {c["match_id"] for c in after_dismiss.json()["cycles"]}
-    assert match_id not in remaining_ids
+    after_dismiss = client.get("/api/v1/matching/cycles", headers=you_headers)
+    assert all(c["match_id"] != match_id for c in after_dismiss.json()["cycles"])
 
 
-def test_wishlist_new_listing_alerts() -> None:
-    client, repo, notifier = _make_client()
-    headers = {"Authorization": "Bearer user_you"}
+def test_wishlist_new_listing_alerts_persist_notifications(test_env, seed_circle):
+    client, SessionLocal = test_env
+    seed_circle()
+    you_headers = {"Authorization": f"Bearer {make_jwt('auth_you')}"}
 
-    # User You's Jacket wants Category "Home appliances" ("Desk Lamp").
-    # Rohan lists a new verified Desk Lamp nearby (~8.6 km away).
-    repo.items["item_new_lamp"] = ListingItem(
-        item_id="item_new_lamp",
-        owner_id="user_rohan",
-        item_name="Study Desk Lamp",
-        category_id="Home appliances",
-        condition=ItemCondition.NEW,
-        availability_status=AvailabilityStatus.AVAILABLE,
-        verification_status=VerificationStatus.VERIFIED,
-        wanted_preferences=(
-            WantedPreference(
-                wanted_id="w_new",
-                item_id="item_new_lamp",
-                preference_type=PreferenceType.SPECIFIC_ITEM,
-                preferred_item_name="Denim Jacket",
-            ),
-        ),
-    )
+    db = SessionLocal()
+    try:
+        # You's Headphones wants Atomic Habits (Books)
+        db.add(
+            WantedItem(
+                item_id="item_headphones",
+                preferred_item_name="Atomic Habits",
+                preferred_category=ItemCategory.BOOKS.value,
+                preference_type=PreferenceType.SPECIFIC_ITEM.value,
+                target_item_id="item_book",
+            )
+        )
+        db.commit()
+    finally:
+        db.close()
 
-    resp = client.post("/api/v1/matching/alerts/check-listing/item_new_lamp", headers=headers)
+    resp = client.post("/api/v1/matching/alerts/check-listing/item_book", headers=you_headers)
     assert resp.status_code == 200
-    payload = resp.json()
-    assert "user_you" in payload["notified_user_ids"]
-    assert payload["alert_count"] >= 1
-    assert len(notifier.events) >= 1
+    data = resp.json()
+    assert "usr_you" in data["notified_user_ids"]
+
+    db = SessionLocal()
+    try:
+        notif = (
+            db.query(Notification)
+            .filter(
+                Notification.user_id == "usr_you",
+                Notification.notification_type == "new_compatible_item",
+            )
+            .first()
+        )
+        assert notif is not None
+        assert "Atomic Habits" in notif.content
+    finally:
+        db.close()

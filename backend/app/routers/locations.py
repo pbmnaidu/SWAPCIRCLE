@@ -5,13 +5,11 @@ from __future__ import annotations
 from typing import Optional
 
 from fastapi import APIRouter, Depends, Query
+from sqlalchemy.orm import Session
 
-from app.core.assumed_interfaces import (
-    AuthenticatedUser,
-    MatchingDataRepository,
-    get_current_user,
-    get_repository,
-)
+from app.core.permissions import get_current_user, require_active_user
+from app.database.connection import get_db
+from app.models.user import User
 from app.schemas.location import (
     DiscoveryResponse,
     ManualLookupResponse,
@@ -19,20 +17,19 @@ from app.schemas.location import (
     SearchLocationResponse,
 )
 from app.services.location_service import LocationService
+from app.services.sqlalchemy_matching_repo import SqlAlchemyMatchingRepository
 
-router = APIRouter(prefix="/api/v1/locations", tags=["Locations"])
+router = APIRouter(prefix="/locations", tags=["Locations"])
 
 
-def _get_location_service(
-    repo: MatchingDataRepository = Depends(get_repository),
-) -> LocationService:
-    return LocationService(repo)
+def _get_location_service(db: Session = Depends(get_db)) -> LocationService:
+    return LocationService(SqlAlchemyMatchingRepository(db))
 
 
 @router.post("/search-context", response_model=SearchLocationResponse)
 def submit_search_location(
     payload: SearchLocationRequest,
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: User = Depends(require_active_user),
     service: LocationService = Depends(_get_location_service),
 ) -> SearchLocationResponse:
     """Submit browser GPS coordinates or manual locality selection (never returns raw GPS)."""
@@ -42,7 +39,7 @@ def submit_search_location(
 @router.get("/lookup", response_model=ManualLookupResponse)
 def manual_location_lookup(
     q: str = Query(..., min_length=2, max_length=120, description="Area or locality name"),
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     service: LocationService = Depends(_get_location_service),
 ) -> ManualLookupResponse:
     """Resolve a manual locality name into a public-safe locality confirmation."""
@@ -58,7 +55,7 @@ def discover_nearby_items(
     q: Optional[str] = Query(default=None, description="Keyword search on item name/description"),
     page: int = Query(default=1, ge=1),
     limit: int = Query(default=20, ge=1, le=100),
-    current_user: AuthenticatedUser = Depends(get_current_user),
+    current_user: User = Depends(get_current_user),
     service: LocationService = Depends(_get_location_service),
 ) -> DiscoveryResponse:
     """Discover eligible items within radius_km without exposing exact coordinates."""

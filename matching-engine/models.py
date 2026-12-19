@@ -38,6 +38,7 @@ class AvailabilityStatus(str, Enum):
     AVAILABLE = "available"
     UNAVAILABLE = "unavailable"
     EXCHANGED = "exchanged"
+    REMOVED = "removed"
 
 
 class VerificationStatus(str, Enum):
@@ -65,6 +66,7 @@ class PreferenceType(str, Enum):
     MULTIPLE_ITEMS = "multiple_items"
     CATEGORY = "category"
     TEXT_DESCRIPTION = "text_description"
+    TEXT = "text"
 
 
 class MatchQuality(str, Enum):

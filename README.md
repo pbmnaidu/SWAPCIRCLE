@@ -1,16 +1,31 @@
 # SwapCircle – Smart, Location-Based, Money-Free Item Exchange Platform
 
-SwapCircle enables permanent, money-free physical item exchanges across **2-person**, **mandatory 3-person circular**, and **extended 4+ person cycles** using graph-based matching and PostGIS spatial discovery.
+SwapCircle enables permanent, money-free physical item exchanges across **2-person**, **mandatory 3-person circular**, and **extended 4+ person cycles**, backed by geotagged image verification, atomic reservations, real-time chat, and reputation/dispute governance.
 
-## Repository Structure (Member 3 Implemented)
-- `matching-engine/` – Pure-Python NetworkX graph builder, bounded item-consistent cycle detector, explainable compatibility scorer, and coordinate-safe location helpers.
-- `backend/` – FastAPI routers (`/api/v1/locations/*`, `/api/v1/matching/*`), Pydantic schemas, PostGIS spatial SQL & migration (`001_member3_postgis_and_matching.sql`), and integration tests.
-- `docs/api-contracts.md` – Shared integration contracts for Members 1, 2, 3, and 4.
+## Integrated Team Architecture (All 4 Members)
+- **Member 1 (`frontend/`)** – React 19 + TypeScript + Tailwind CSS v4 + Vite 6 web interface (`Home`, `My items`, `Circles`, `Exchange`, `Impact`) matching [SwapCircle Three-Way Exchange.pdf](SwapCircle%20Three-Way%20Exchange.pdf).
+- **Member 2 (`backend/`)** – FastAPI core, Supabase JWT auth & RBAC, SQLAlchemy models & Alembic migrations, EXIF geotag verification (`ExifRead` + `Pillow`), atomic reservations, permanent ownership transfer, and Admin/Audit APIs.
+- **Member 3 (`matching-engine/` & `backend/app/routers/{locations,matching}.py`)** – Pure-Python NetworkX item-level graph builder, bounded 2/3/4+ cycle detector, explainable compatibility scorer, PostGIS spatial discovery queries, pre-reservation revalidation, and wishlist alerts.
+- **Member 4 (`backend/app/routers/{exchanges,chat,notifications,reviews,disputes}.py`)** – 10-state exchange lifecycle state machine, WebSocket `ConnectionManager` for private/group chat & notifications, review/dispute/appeal contracts, and impact metrics.
 
 ## Quick Start
-```bash
+
+### 1. Backend API & Tests
+```powershell
 pip install -r requirements.txt
-python -m pytest matching-engine/tests backend/tests -v
-uvicorn app.main:app --app-dir backend --reload
+python -m pytest matching-engine/tests -v
+cd backend
+python -m pytest -v
+python scripts/seed_dev.py
+uvicorn app.main:app --reload --port 8000
 ```
-Open `http://127.0.0.1:8000/docs` for interactive Swagger documentation.
+Interactive OpenAPI docs: `http://127.0.0.1:8000/docs`
+
+### 2. Frontend Web App
+```powershell
+cd frontend
+npm.cmd install
+npm.cmd run build
+npm.cmd run dev -- --port 5173
+```
+Open `http://localhost:5173`
