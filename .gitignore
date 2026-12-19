@@ -25,6 +25,7 @@ local_storage/
 node_modules/
 dist/
 *.tsbuildinfo
+.vercel/
 
 # Uploaded archives
 *.zip
